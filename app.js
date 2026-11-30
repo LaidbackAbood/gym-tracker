@@ -22,7 +22,12 @@
   function defaultState() {
     return {
       v: 1,
-      settings: { unit: 'kg', heightCm: null, sound: true, restSec: 90 },
+      settings: { unit: 'kg', heightCm: null, sound: true, restSec: 90, wake: true, silentMode: false },
+      buddy: null,      // { char, name, color, skin, owned:[], equipped:{}, spent, fed:[], adopted }
+      ach: {},          // achievement id -> date unlocked
+      questsDone: {},   // 'weekKey:questId' -> { d, c }
+      seen: {},         // { level, stage, streak } last values shown, for celebrations
+      swapsUsed: 0,
       plan: JSON.parse(JSON.stringify(D.days)),
       customExercises: {},
       sessions: {}, // date -> { dayId, dayName, type, swaps, entries: {exId: {sets:[{w,r,pr}], done, note}}, finished }
@@ -47,7 +52,8 @@
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
-  const ui = { tab: 'today', dayId: null, logEx: null, editIndex: null, edit: null, calMonth: new Date(), calSel: null, range: '1M', statsWeek: 0, rest: null, settingsFrom: 'today' };
+  const ui = { tab: 'today', dayId: null, logEx: null, editIndex: null, edit: null, calMonth: new Date(), calSel: null, range: '1M', statsWeek: 0, rest: null, settingsFrom: 'today', pick: null, shopFilter: 'all', justLogged: null, justDone: null, justSupp: null, xpPrev: null, tapN: 0 };
+  const B = window.BUDDY;
 
   // ---------------------------------------------------------------- units
   const unit = () => S.settings.unit;
@@ -160,6 +166,8 @@
     }
     for (const d of Object.values(S.daily)) { if (d.protein) xp += 10; if (d.creatine) xp += 10; }
     xp += Object.keys(S.body).length * 5;
+    xp += Object.keys(S.ach || {}).length * B.ACH_XP;
+    xp += Object.keys(S.questsDone || {}).length * 50;
     return xp;
   }
   function levelInfo(xp) {
@@ -208,7 +216,25 @@
       [784, 988, 1175, 1568].forEach((f) => tone(f, 0.5, 0.9, 'triangle', 0.06));
     },
     timer: () => { tone(988, 0, 0.14, 'sine', 0.18); tone(988, 0.22, 0.14, 'sine', 0.18); tone(1319, 0.44, 0.3, 'sine', 0.18); },
+    coin: () => { tone(1319, 0, 0.07, 'square', 0.05); tone(1976, 0.07, 0.16, 'square', 0.05); },
+    boop: () => sweep(420, 760, 0, 0.14, 'sine', 0.14),
+    munch: () => { [0, 0.12, 0.24].forEach((t) => sweep(220, 140, t, 0.08, 'triangle', 0.12)); tone(880, 0.4, 0.12, 'sine', 0.08); },
+    levelup: () => {
+      [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, i * 0.08, 0.18, 'square', 0.045));
+      [1047, 1319, 1568, 2093].forEach((f) => tone(f, 0.45, 1.0, 'triangle', 0.055));
+    },
+    achieve: () => { [1568, 1976, 2349].forEach((f, i) => tone(f, i * 0.06, 0.5, 'sine', 0.07)); tone(784, 0, 0.6, 'triangle', 0.06); },
+    quest: () => { [659, 784, 988, 1319].forEach((f, i) => tone(f, i * 0.1, 0.22, 'triangle', 0.1)); },
   };
+  function sweep(f1, f2, start, dur, type = 'sine', gain = 0.12) {
+    const a = ac(); if (!a) return;
+    const t = a.currentTime + start; const o = a.createOscillator(); const g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(f1, t); o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain, t + 0.015); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(a.destination); o.start(t); o.stop(t + dur + 0.05);
+  }
+  // iPhone: 'playback' plays even with the silent switch on (but may pause your music); 'ambient' mixes with music.
+  function applyAudioSession() { try { if (navigator.audioSession) navigator.audioSession.type = S.settings.silentMode ? 'playback' : 'ambient'; } catch (e) { /* unsupported */ } }
   const play = (name) => { if (S.settings.sound) try { SFX[name](); } catch (e) { /* ignore */ } };
 
   // ---------------------------------------------------------------- icons
@@ -247,16 +273,27 @@
     else if (ui.tab === 'stats') html = viewStats();
     else if (ui.tab === 'settings') html = viewSettings();
     else if (ui.tab === 'photos') html = viewPhotos();
+    else if (ui.tab === 'buddy') html = S.buddy ? viewBuddy() : viewBuddyPick();
+    else if (ui.tab === 'pick') html = viewBuddyPick();
+    else if (ui.tab === 'shop') html = viewShop();
+    else if (ui.tab === 'wardrobe') html = viewWardrobe();
+    else if (ui.tab === 'trophies') html = viewTrophies();
     else html = viewToday();
     const showNav = ui.tab !== 'log';
     $app.innerHTML = html + (showNav ? nav() : '') + restBar();
     $app.classList.toggle('has-rest', !!ui.rest && showNav);
     if (ui.tab === 'photos') loadPhotos();
+    // animate XP bar from its previous width
+    const bar = document.querySelector('.xpbar > div[data-to]');
+    if (bar) requestAnimationFrame(() => requestAnimationFrame(() => { bar.style.width = bar.dataset.to; }));
+    ui.justLogged = null; ui.justDone = null; ui.justSupp = null;
+    updateWakeLock();
   }
 
   function nav() {
-    const t = (id, label, icon) => `<button type="button" data-a="tab" data-tab="${id}" class="${ui.tab === id ? 'on' : ''}" aria-current="${ui.tab === id ? 'page' : 'false'}">${icon}${label}</button>`;
-    return `<nav class="tabs" aria-label="Main">${t('today', 'Today', I.tabToday())}${t('calendar', 'Calendar', I.tabCal())}${t('body', 'Body', I.tabBody())}${t('stats', 'Stats', I.tabStats())}</nav>`;
+    const t = (id, label, icon) => { const on = ui.tab === id || (id === 'buddy' && ['pick', 'shop', 'wardrobe', 'trophies'].includes(ui.tab)); return `<button type="button" data-a="tab" data-tab="${id}" class="${on ? 'on' : ''}" aria-current="${on ? 'page' : 'false'}">${icon}${label}</button>`; };
+    const buddyIcon = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4c5 0 7 4 7 8.5S16 20 12 20s-7-3-7-7.5S7 4 12 4z"/><circle cx="9.5" cy="11" r=".8" fill="currentColor"/><circle cx="14.5" cy="11" r=".8" fill="currentColor"/><path d="M10 14.5q2 1.5 4 0"/></svg>`;
+    return `<nav class="tabs" aria-label="Main">${t('today', 'Today', I.tabToday())}${t('calendar', 'Calendar', I.tabCal())}${t('buddy', 'Buddy', buddyIcon)}${t('body', 'Body', I.tabBody())}${t('stats', 'Stats', I.tabStats())}</nav>`;
   }
 
   // ---- Today
@@ -274,6 +311,12 @@
     const started = sess && hasSets(sess);
     const finished = sess && sess.finished && sess.dayId === dayId;
     const insight = buildInsights()[0];
+    const pct = Math.round((lv.into / lv.need) * 100);
+    const fromPct = ui.xpPrev && ui.xpPrev.level === lv.level ? ui.xpPrev.pct : (ui.xpPrev ? 0 : pct);
+    ui.xpPrev = { level: lv.level, pct };
+    const flameUp = st > (S.seen.streakShown ?? st);
+    if (S.seen.streakShown !== st) { S.seen.streakShown = st; save(); }
+    const wk = weekKey(); const qs = B.weeklyQuests(wk); const qDone = qs.filter((q) => S.questsDone[wk + ':' + q.id]).length;
 
     const items = exIds.map((id) => {
       const e = ex(id);
@@ -290,7 +333,7 @@
       }
       const chk = en && en.done ? `<span class="check done">${I.check('#0E0F12')}</span>` : sets.length ? `<span class="check partial"></span>` : `<span class="check"></span>`;
       const right = pr ? `<span class="badge pr">PR</span>` : I.chev();
-      return `<button type="button" class="ex-item" data-a="openEx" data-ex="${esc(id)}">${chk}<span class="body"><span class="name">${esc(e.name)}</span><span class="sub">${sub}</span></span>${right}</button>`;
+      return `<button type="button" class="ex-item ${ui.justDone === id ? 'pulse' : ''}" data-a="openEx" data-ex="${esc(id)}">${chk}<span class="body"><span class="name">${esc(e.name)}</span><span class="sub">${sub}</span></span>${right}</button>`;
     }).join('');
 
     const tabs = S.plan.map((d) => `<button type="button" data-a="pickDay" data-day="${d.id}" class="${d.id === dayId ? 'on' : ''} ${d.id === nd.id ? 'next' : ''}" aria-pressed="${d.id === dayId}">${esc(d.name)}</button>`).join('');
@@ -302,13 +345,13 @@
           <h1 class="title">${esc(day.name)} <span class="small muted" style="font-family:Inter;font-weight:400">${esc(day.focus || '')}</span></h1>
         </div>
         <div class="row" style="gap:8px">
-          <span class="pill" title="Workout streak">${I.flame()}<span>${st}</span><span class="sr">workout streak</span></span>
+          <span class="pill ${flameUp ? 'flame-up' : ''}" title="Workout streak"><span class="flame">${I.flame()}</span><span>${st}</span><span class="sr">workout streak</span></span>
           <button type="button" class="icon-btn" data-a="openSettings" aria-label="Settings">${I.gear()}</button>
         </div>
       </div>
       <div class="col">
         <div class="between tiny muted"><span class="row" style="gap:8px"><span class="level-badge" style="width:28px;height:28px;font-size:13px">${lv.level}</span>Level ${lv.level}</span><span>${lv.into} / ${lv.need} XP</span></div>
-        <div class="xpbar" role="progressbar" aria-valuemin="0" aria-valuemax="${lv.need}" aria-valuenow="${lv.into}" aria-label="XP to next level"><div style="width:${Math.round((lv.into / lv.need) * 100)}%"></div></div>
+        <div class="xpbar" role="progressbar" aria-valuemin="0" aria-valuemax="${lv.need}" aria-valuenow="${lv.into}" aria-label="XP to next level"><div style="width:${fromPct}%" data-to="${pct}%"></div></div>
       </div>
       <div class="daytabs" role="group" aria-label="Workout day">${tabs}</div>
       ${finished ? `<div class="hint">${I.check('#C6F432', 18)}<span><b>Workout complete.</b> Next up: <b>${esc(planDay(S.plan[(planIndex(dayId) + 1) % S.plan.length].id).name)}</b>.</span></div>` : ''}
@@ -317,9 +360,10 @@
       ${started && !finished && sess.dayId === dayId ? `<button type="button" class="btn accent block" data-a="finishWorkout">${I.check()}Finish workout</button>` : ''}
       <span class="h2">Daily</span>
       <div class="supp">
-        <button type="button" class="${daily.protein ? 'on' : ''}" data-a="supp" data-k="protein" aria-pressed="${!!daily.protein}">${daily.protein ? I.check() : ''}Protein${daily.protein ? '' : '?'}</button>
-        <button type="button" class="${daily.creatine ? 'on' : ''}" data-a="supp" data-k="creatine" aria-pressed="${!!daily.creatine}">${daily.creatine ? I.check() : ''}Creatine${daily.creatine ? '' : '?'}</button>
+        <button type="button" class="${daily.protein ? 'on' : ''} ${ui.justSupp === 'protein' ? 'pop' : ''}" data-a="supp" data-k="protein" aria-pressed="${!!daily.protein}">${daily.protein ? I.check() : ''}Protein${daily.protein ? '' : '?'}</button>
+        <button type="button" class="${daily.creatine ? 'on' : ''} ${ui.justSupp === 'creatine' ? 'pop' : ''}" data-a="supp" data-k="creatine" aria-pressed="${!!daily.creatine}">${daily.creatine ? I.check() : ''}Creatine${daily.creatine ? '' : '?'}</button>
       </div>
+      <button type="button" class="ex-item" data-a="tab" data-tab="buddy">${S.buddy ? `<span style="width:40px;height:40px;flex-shrink:0;display:flex;align-items:center;justify-content:center">${buddySVG(40)}</span>` : `<span class="check" style="border-color:#FFD23F"></span>`}<span class="body"><span class="name">Weekly quests · ${qDone}/${qs.length}</span><span class="sub">${S.buddy ? `${esc(S.buddy.name)} is ${moodLabel(buddyMood().mood).toLowerCase()} · ${coins()} coins` : 'Adopt a gym buddy to spend your coins'}</span></span>${I.chev()}</button>
       <button type="button" class="ex-item" data-a="logWeight">${I.scale()}<span class="body"><span class="name">Today's weight</span><span class="sub">${S.body[date] ? fmtW(S.body[date]) + ' logged' : 'Tap to log'}</span></span>${S.body[date] ? `<span class="check done">${I.check('#0E0F12')}</span>` : I.chev()}</button>
       ${insight ? `<div class="insight"><span class="dot" style="background:${insight.c}"></span><span>${insight.t}</span></div>` : ''}
     </main>`;
@@ -360,7 +404,7 @@
         </div>`);
       } else if (i < sets.length) {
         const s = sets[i];
-        rows.push(`<button type="button" class="set-row ${s.pr ? 'pr' : ''}" data-a="editSet" data-i="${i}" aria-label="Edit set ${i + 1}"><span class="n">${i + 1}</span><span class="v">${s.w ? fmtNum(toDisp(s.w)) : (e.bodyweight ? 'BW' : '0')}</span><span class="v">${s.r}</span><span class="check done" style="${s.pr ? 'background:#FFD23F' : ''}">${s.pr ? '<b style="font-size:10px;color:#0E0F12">PR</b>' : I.check('#0E0F12')}</span></button>`);
+        rows.push(`<button type="button" class="set-row ${s.pr ? 'pr' : ''} ${ui.justLogged === i ? 'pop' : ''}" data-a="editSet" data-i="${i}" aria-label="Edit set ${i + 1}"><span class="n">${i + 1}</span><span class="v">${s.w ? fmtNum(toDisp(s.w)) : (e.bodyweight ? 'BW' : '0')}</span><span class="v">${s.r}</span><span class="check done" style="${s.pr ? 'background:#FFD23F' : ''}">${s.pr ? '<b style="font-size:10px;color:#0E0F12">PR</b>' : I.check('#0E0F12')}</span></button>`);
       } else {
         const g = ui.edit;
         rows.push(`<div class="set-row ghost"><span class="n">${i + 1}</span><span class="v">${g.w == null ? '—' : fmtNum(g.w)}</span><span class="v">${g.r ?? '—'}</span><span></span></div>`);
@@ -666,6 +710,8 @@
           : `<div class="grid2"><label class="field">Height (ft)<input id="inFt" inputmode="numeric" value="${ft}" placeholder="5"></label><label class="field">(in)<input id="inIn" inputmode="numeric" value="${inch}" placeholder="11"></label></div>`}
         <div class="col"><span class="small muted">Rest timer</span><div class="seg four">${[60, 90, 120, 180].map((s) => `<button type="button" class="${st.restSec === s ? 'on' : ''}" data-a="setRest" data-s="${s}">${s < 120 ? s + 's' : s / 60 + ' min'}</button>`).join('')}</div></div>
         <div class="between"><span>Sound effects</span><div class="seg" style="width:160px"><button type="button" class="${st.sound ? 'on' : ''}" data-a="setSound" data-v="1">On</button><button type="button" class="${!st.sound ? 'on' : ''}" data-a="setSound" data-v="0">Off</button></div></div>
+        <div class="col" style="gap:6px"><div class="between"><span>Sounds in silent mode</span><div class="seg" style="width:160px"><button type="button" class="${st.silentMode ? 'on' : ''}" data-a="setFlag" data-k="silentMode" data-v="1">On</button><button type="button" class="${!st.silentMode ? 'on' : ''}" data-a="setFlag" data-k="silentMode" data-v="0">Off</button></div></div><span class="tiny muted">On: sounds play even with the iPhone silent switch on, but may pause music you're playing. Off: sounds mix with your music but follow the silent switch.</span></div>
+        <div class="col" style="gap:6px"><div class="between"><span>Keep screen awake</span><div class="seg" style="width:160px"><button type="button" class="${st.wake ? 'on' : ''}" data-a="setFlag" data-k="wake" data-v="1">On</button><button type="button" class="${!st.wake ? 'on' : ''}" data-a="setFlag" data-k="wake" data-v="0">Off</button></div></div><span class="tiny muted">Stops the phone locking during a workout, so the rest timer can always ring.</span></div>
       </div>
       <span class="h2">Data</span>
       <div class="list">
@@ -853,8 +899,8 @@
     const mm = `${Math.floor(left / 60)}:${pad(left % 60)}`;
     return `<div class="rest ${left === 0 ? 'done' : ''}" id="restBar" style="${ui.tab === 'log' ? 'bottom:calc(84px + var(--safe-b))' : ''}">${I.timer()}<span class="t" id="restT">${left === 0 ? 'Go!' : mm}</span><div class="bar"><div id="restP" style="width:${pct}%"></div></div><button type="button" data-a="restAdd">+30s</button><button type="button" data-a="restStop">${left === 0 ? 'Close' : 'Skip'}</button></div>`;
   }
-  function startRest() {
-    ui.rest = { end: Date.now() + S.settings.restSec * 1000, total: S.settings.restSec, fired: false };
+  function startRest(exId) {
+    ui.rest = { end: Date.now() + S.settings.restSec * 1000, total: S.settings.restSec, fired: false, exId };
     clearInterval(restInterval);
     restInterval = setInterval(tickRest, 250);
   }
@@ -864,11 +910,367 @@
     const t = document.getElementById('restT'); const p = document.getElementById('restP'); const bar = document.getElementById('restBar');
     if (t) t.textContent = left === 0 ? 'Go!' : `${Math.floor(left / 60)}:${pad(left % 60)}`;
     if (p) p.style.width = `${100 - Math.round((left / ui.rest.total) * 100)}%`;
-    if (left === 0 && !ui.rest.fired) {
-      ui.rest.fired = true; play('timer');
-      if (bar) { bar.classList.add('done'); const b = bar.querySelectorAll('button')[1]; if (b) b.textContent = 'Close'; }
-      setTimeout(() => { if (ui.rest && ui.rest.fired) { ui.rest = null; const rb = document.getElementById('restBar'); if (rb) rb.remove(); } }, 8000);
+    if (left === 0 && !ui.rest.fired && document.visibilityState === 'visible') {
+      ui.rest.fired = true;
+      const ago = Math.round((Date.now() - ui.rest.end) / 1000);
+      play('timer');
+      restDoneBanner(ui.rest.exId, ago);
+      ui.rest = null; clearInterval(restInterval);
+      const rb = document.getElementById('restBar'); if (rb) rb.remove();
+      $app.classList.remove('has-rest');
+      updateWakeLock();
     }
+  }
+  function restDoneBanner(exId, ago) {
+    const old = document.getElementById('restDone'); if (old) old.remove();
+    const sess = todaySession(); const en = sess && exId && sess.entries[exId];
+    const next = en ? `Set ${en.sets.length + 1} of ${esc(ex(exId).name)} is ready` : 'Time for your next set';
+    const onIt = ui.tab === 'log' && ui.logEx === exId;
+    const el = document.createElement('div');
+    el.id = 'restDone'; el.className = 'rest-done'; el.setAttribute('role', 'alert');
+    el.innerHTML = `${I.timer()}<div class="body"><b>${ago > 3 ? `Rest finished ${ago < 60 ? ago + ' s' : Math.round(ago / 60) + ' min'} ago` : 'Rest over!'}</b><span>${next}</span></div>${!onIt && en && !en.done ? `<button type="button" data-a="restGo" data-ex="${esc(exId)}">Log it</button>` : ''}<button type="button" data-a="restDismiss" aria-label="Dismiss">✕</button>`;
+    document.body.appendChild(el);
+    setTimeout(() => { if (el.isConnected) el.remove(); }, 12000);
+  }
+
+  // ---------------------------------------------------------------- keep screen awake
+  let wakeLock = null;
+  async function updateWakeLock() {
+    if (!('wakeLock' in navigator)) return;
+    const sess = todaySession();
+    const want = S.settings.wake && document.visibilityState === 'visible' && (ui.tab === 'log' || !!ui.rest || (sess && hasSets(sess) && !sess.finished));
+    try {
+      if (want && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
+      else if (!want && wakeLock) { const w = wakeLock; wakeLock = null; await w.release(); }
+    } catch (e) { wakeLock = null; }
+  }
+
+  // ---------------------------------------------------------------- celebrations queue
+  const queue = [];
+  function enqueue(fn) { queue.push(fn); if (!$ov.innerHTML) nextOverlay(); }
+  function nextOverlay() { const f = queue.shift(); if (f) f(); }
+  function floatText(text, el, color) {
+    const r = el ? el.getBoundingClientRect() : { left: window.innerWidth / 2, top: window.innerHeight / 2, width: 0 };
+    const f = document.createElement('div'); f.className = 'float'; f.textContent = text; if (color) f.style.color = color;
+    f.style.left = `${r.left + r.width / 2}px`; f.style.top = `${r.top}px`;
+    document.body.appendChild(f); setTimeout(() => f.remove(), 1100);
+  }
+
+  // ---------------------------------------------------------------- game: stats, coins, buddy
+  const weekKey = () => weekRange(0).start;
+  function longestRun(flagKey) {
+    const ks = Object.keys(S.daily).filter((k) => S.daily[k][flagKey]).sort();
+    let best = 0, run = 0;
+    ks.forEach((k, i) => { run = i && daysBetween(ks[i - 1], k) === 1 ? run + 1 : 1; best = Math.max(best, run); });
+    return best;
+  }
+  function gameStats() {
+    const keys = sessionKeys().filter((k) => hasSets(S.sessions[k]));
+    let sets = 0, prs = 0, exDone = 0, finished = 0, volume = 0, swaps = S.swapsUsed || 0;
+    const days = new Set(); const wk = {};
+    let maxStreak = 0, run = 0;
+    keys.forEach((k, i) => {
+      const s = S.sessions[k]; days.add(s.dayId); if (s.finished) finished++;
+      if (s.swaps && Object.keys(s.swaps).length && !S.swapsUsed) swaps++;
+      for (const en of Object.values(s.entries)) { const st = en.sets || []; sets += st.length; prs += st.filter((x) => x.pr).length; if (en.done) exDone++; for (const x of st) volume += (x.w || 0) * x.r; }
+      run = i && daysBetween(keys[i - 1], k) <= 3 ? run + 1 : 1; maxStreak = Math.max(maxStreak, run);
+      const w = dkey(weekStart(parseKey(k))); wk[w] = (wk[w] || 0) + 1;
+    });
+    let supp = 0; for (const d of Object.values(S.daily)) { if (d.protein) supp++; if (d.creatine) supp++; }
+    const bd = S.buddy;
+    return {
+      sets, prs, exDone, finished, volume, swaps, supp, workouts: keys.length, maxStreak,
+      bestWeek: Math.max(0, ...Object.values(wk)), allDays: S.plan.every((d) => days.has(d.id)),
+      proteinStreak: longestRun('protein'), creatineStreak: longestRun('creatine'), weighIns: Object.keys(S.body).length,
+      purchases: bd ? (bd.owned || []).length + (bd.fed || []).length : 0, stage: B.stageFor(keys.length),
+    };
+  }
+  function weekQuestStats() {
+    const { start, end } = weekRange(0);
+    const keys = sessionKeys().filter((k) => k >= start && k <= end && hasSets(S.sessions[k]));
+    let prs = 0, sets = 0, full = 0, legs = 0;
+    for (const k of keys) {
+      const s = S.sessions[k]; if (s.type === 'legs') legs++;
+      const ids = sessionExercises(s.dayId, s); if (ids.every((id) => s.entries[id] && s.entries[id].done)) full++;
+      for (const en of Object.values(s.entries)) { sets += (en.sets || []).length; prs += (en.sets || []).filter((x) => x.pr).length; }
+    }
+    let protein = 0, creatine = 0, weighIns = 0;
+    for (let i = 0; i < 7; i++) { const d = dkey(addDays(parseKey(start), i)); if (d > end) break; const x = S.daily[d] || {}; if (x.protein) protein++; if (x.creatine) creatine++; if (S.body[d] != null) weighIns++; }
+    return { workouts: keys.length, prs, sets, fullWorkouts: full, legDays: legs, protein, creatine, weighIns };
+  }
+  function coinsEarned(gs) {
+    return gs.sets + gs.exDone * 5 + gs.finished * 25 + gs.prs * 50 + gs.supp * 5 + gs.weighIns * 5
+      + Object.keys(S.ach).length * B.ACH_COINS + Object.values(S.questsDone).reduce((a, q) => a + (q.c || 0), 0);
+  }
+  function coins(gs) { return Math.max(0, coinsEarned(gs || gameStats()) - ((S.buddy && S.buddy.spent) || 0)); }
+  function daysSinceWorkout() {
+    const keys = sessionKeys().filter((k) => hasSets(S.sessions[k]));
+    return keys.length ? daysBetween(keys[keys.length - 1], dkey()) : null;
+  }
+  function buddyMood() {
+    const d = daysSinceWorkout();
+    const mood = d == null ? 'content' : d <= 1 ? 'energetic' : d === 2 ? 'content' : d <= 6 ? 'lazy' : 'couch';
+    return { mood, days: d };
+  }
+  const moodLabel = (m) => ({ energetic: 'Energetic', content: 'Content', lazy: 'Lazy', couch: 'Couch potato' }[m]);
+  function buddyStats(gs) {
+    const bd = S.buddy; const { days } = buddyMood();
+    const gear = B.SHOP.filter((i) => i.type === 'gear' && bd.owned.includes(i.id)).reduce((a, i) => a + i.str, 0);
+    const decay = days != null && days >= 7 ? Math.min(20, (days - 6) * 2) : 0;
+    const strength = clamp(Math.round(10 + gs.workouts * 1.2 + gear - decay), 1, 100);
+    const cutoff = Date.now() - 48 * 3600 * 1000;
+    const fed = (bd.fed || []).filter((f) => f.t >= cutoff);
+    const fe = fed.reduce((a, f) => a + f.e, 0), fm = fed.reduce((a, f) => a + f.m, 0);
+    const baseE = days == null ? 70 : [92, 82, 66, 45, 36, 30, 24][days] ?? 15;
+    const baseM = days == null ? 75 : [95, 86, 72, 46, 40, 34, 28][days] ?? 18;
+    const today = S.daily[dkey()] || {};
+    const energy = clamp(baseE + fe, 0, 100);
+    const mood = clamp(baseM + fm + (today.protein ? 3 : 0) + (today.creatine ? 3 : 0), 0, 100);
+    return { strength, energy, mood, gear };
+  }
+  function buddySVG(size, over = {}) {
+    const bd = S.buddy; if (!bd) return '';
+    const gs = over.gs || null;
+    const stage = over.stage != null ? over.stage : B.stageFor(gs ? gs.workouts : sessionKeys().filter((k) => hasSets(S.sessions[k])).length);
+    const eq = { ...(bd.equipped || {}) };
+    if (eq.wrist && !bd.owned.includes('wraps')) eq.wrist = false;
+    return B.render({ char: bd.char, color: bd.color, skin: bd.skin, stage, mood: over.mood || buddyMood().mood, outfit: eq, belt: bd.owned.includes('belt'), size, label: `${bd.name}` });
+  }
+  const coinIcon = (s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#FFD23F"/><circle cx="12" cy="12" r="6.5" fill="none" stroke="#C99A00" stroke-width="2"/></svg>`;
+  const coinPill = (n) => `<span class="pill coin-pill" id="coinPill">${coinIcon()}<span>${n}</span><span class="sr">coins</span></span>`;
+
+  function initSeen() {
+    if (S.seen && S.seen.level != null) return;
+    const gs = gameStats();
+    B.ACH.forEach((a) => { if (!S.ach[a.id] && a.t(gs)) S.ach[a.id] = dkey(); });
+    const wk = weekKey(); const ws = weekQuestStats();
+    B.weeklyQuests(wk).forEach((q) => { if (q.p(ws) >= q.goal) S.questsDone[wk + ':' + q.id] = { d: dkey(), c: q.coins }; });
+    S.seen = { ...(S.seen || {}), level: levelInfo(computeXP()).level, stage: gs.stage };
+    save();
+  }
+  function afterProgress() {
+    const gs = gameStats();
+    const newA = B.ACH.filter((a) => !S.ach[a.id] && a.t(gs)); newA.forEach((a) => { S.ach[a.id] = dkey(); });
+    const wk = weekKey(); const ws = weekQuestStats();
+    const newQ = B.weeklyQuests(wk).filter((q) => !S.questsDone[wk + ':' + q.id] && q.p(ws) >= q.goal);
+    newQ.forEach((q) => { S.questsDone[wk + ':' + q.id] = { d: dkey(), c: q.coins }; });
+    const stageUp = !!S.buddy && gs.stage > (S.seen.stage ?? gs.stage);
+    S.seen.stage = gs.stage;
+    const lv = levelInfo(computeXP()).level; const lvUp = lv > (S.seen.level ?? lv); S.seen.level = lv;
+    save();
+    if (newA.length) enqueue(() => showAchievements(newA));
+    if (newQ.length) enqueue(() => showQuests(newQ));
+    if (stageUp) enqueue(() => showStageUp(gs.stage));
+    if (lvUp) enqueue(() => showLevelUp(lv));
+    if (newA.length || newQ.length || stageUp || lvUp) { if (ui.tab === 'today' || ui.tab === 'buddy') render(); }
+  }
+  function celebrate(cls, inner, sound) {
+    play(sound);
+    $ov.innerHTML = `<div class="pr-screen ${cls}" role="dialog" aria-modal="true">${confetti()}<div class="inner">${inner}<button type="button" class="btn primary block" data-a="closeSheet">Nice!</button></div></div>`;
+  }
+  function showAchievements(list) {
+    celebrate('ach', `<div class="trophy">${I.trophy('#FFD23F', 60)}</div>
+      <div class="col" style="align-items:center;gap:6px"><span class="pr-label">Achievement${list.length > 1 ? 's' : ''} unlocked</span>
+      ${list.map((a) => `<span class="pr-big" style="font-size:${list.length > 1 ? 26 : 36}px">${esc(a.name)}</span><span class="muted">${esc(a.desc)}</span>`).join('')}</div>
+      <span class="xp-chip">+${B.ACH_XP * list.length} XP · +${B.ACH_COINS * list.length} coins</span>`, 'achieve');
+  }
+  function showQuests(list) {
+    const c = list.reduce((a, q) => a + q.coins, 0);
+    celebrate('quest', `<div class="trophy" style="border-color:#5AB0FF;background:#10223A"><svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#5AB0FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M8 12l3 3 5-6"/></svg></div>
+      <div class="col" style="align-items:center;gap:6px"><span class="pr-label" style="color:#5AB0FF">Weekly quest complete</span>
+      ${list.map((q) => `<span class="pr-big" style="font-size:28px">${esc(q.name)}</span>`).join('')}</div>
+      <span class="xp-chip">+${c} coins · +${50 * list.length} XP</span>`, 'quest');
+  }
+  function showLevelUp(lv) {
+    celebrate('level', `<div class="trophy level-ring"><span class="pr-big" style="font-size:54px;color:#C6F432">${lv}</span></div>
+      <div class="col" style="align-items:center;gap:6px"><span class="pr-label" style="color:#C6F432">Level up!</span><span class="pr-big">Level ${lv}</span><span class="muted">Keep stacking XP — every set counts.</span></div>`, 'levelup');
+  }
+  function showStageUp(stage) {
+    const bd = S.buddy;
+    celebrate('stage', `<div class="stage-up">${buddySVG(200, { stage, mood: 'energetic' })}</div>
+      <div class="col" style="align-items:center;gap:6px"><span class="pr-label" style="color:#C6F432">Your buddy grew!</span><span class="pr-big">${esc(bd.name)} is now ${B.STAGES[stage].name}</span><span class="muted">New items unlocked in the shop.</span></div>`, 'levelup');
+  }
+
+  // ---- Buddy views
+  function viewBuddyPick() {
+    const keep = !!S.buddy;
+    if (!ui.pick) ui.pick = keep ? { char: S.buddy.char, color: S.buddy.color, skin: S.buddy.skin || B.SKINS[1], name: S.buddy.name } : { char: 'bloop', color: B.CHARS.bloop.colors[0], skin: B.SKINS[1], name: 'Bloop' };
+    const p = ui.pick; const def = B.CHARS[p.char];
+    const cards = Object.entries(B.CHARS).map(([id, c]) => `<button type="button" class="pick-card ${p.char === id ? 'on' : ''}" data-a="pickChar" data-id="${id}" aria-pressed="${p.char === id}">
+      ${B.render({ char: id, color: p.char === id ? p.color : c.colors[0], skin: p.skin, stage: 0, mood: 'energetic', size: 92 })}
+      <span class="nm">${c.name}</span><span class="tr">${c.trait}</span></button>`).join('');
+    const sw = def.colors.map((c) => `<button type="button" class="swatch ${p.color === c ? 'on' : ''}" style="background:${c}" data-a="pickColor" data-c="${c}" aria-label="Colour ${c}" aria-pressed="${p.color === c}"></button>`).join('');
+    const skins = def.human ? `<div class="col"><span class="small muted">Skin tone</span><div class="row" style="gap:10px;flex-wrap:wrap">${B.SKINS.map((c) => `<button type="button" class="swatch ${p.skin === c ? 'on' : ''}" style="background:${c}" data-a="pickSkin" data-c="${c}" aria-label="Skin tone" aria-pressed="${p.skin === c}"></button>`).join('')}</div></div>` : '';
+    return `<main>
+      ${keep ? `<div class="between"><button type="button" class="icon-btn" data-a="tab" data-tab="wardrobe" aria-label="Back">${I.back()}</button><span class="h2">Change buddy</span><span style="width:44px"></span></div>` : `<div class="col" style="gap:4px"><span class="tiny" style="color:#C6F432;font-weight:700;letter-spacing:.1em">NEW</span><h1 class="title">Choose your gym buddy</h1><span class="small muted">It gets stronger every time you train — and lazy when you don't.</span></div>`}
+      <div class="pick-preview">${B.render({ char: p.char, color: p.color, skin: p.skin, stage: 0, mood: 'energetic', size: 150 })}</div>
+      <div class="pick-grid">${cards}</div>
+      <div class="col"><span class="small muted">${def.human ? 'Outfit colour' : 'Colour'}</span><div class="row" style="gap:10px;flex-wrap:wrap">${sw}</div></div>
+      ${skins}
+      <label class="field">Name<input id="inBuddyName" value="${esc(p.name)}" maxlength="16"></label>
+      ${keep ? '<p class="tiny muted" style="margin:0">Your coins, items and progress stay the same.</p>' : ''}
+      <button type="button" class="btn primary block" data-a="adopt">${keep ? 'Save changes' : `Adopt ${esc(p.name || def.name)}`}</button>
+    </main>`;
+  }
+
+  function viewBuddy() {
+    const bd = S.buddy; const gs = gameStats(); const st = buddyStats(gs); const { mood, days } = buddyMood();
+    const stage = gs.stage; const next = B.STAGES[stage + 1];
+    const today = todaySession();
+    const prToday = today && Object.values(today.entries).some((e) => (e.sets || []).some((x) => x.pr));
+    const seed = Math.floor(Date.now() / 86400000) + ui.tapN;
+    const say = B.line({ mood, days, next: nextDay().name, prToday, trainedToday: today && hasSets(today), first: !gs.workouts, seed });
+    const bar = (label, v, color, warn = true) => { const low = warn && v < 40; return `<div class="mbar" style="grid-template-columns:74px minmax(0,1fr) 32px;font-size:13px"><span>${label}</span><div class="track"><div style="width:${v}%;background:${low ? '#6B7480' : color}"></div></div><span style="text-align:right;color:${low ? '#FF8A3D' : '#9AA3AF'}">${v}</span></div>`; };
+    const wk = weekKey(); const ws = weekQuestStats();
+    const quests = B.weeklyQuests(wk).map((q) => {
+      const v = Math.min(q.goal, q.p(ws)); const done = !!S.questsDone[wk + ':' + q.id];
+      return `<div class="quest ${done ? 'done' : ''}"><div class="between small"><span style="font-weight:600">${done ? I.check('#C6F432', 14) + ' ' : ''}${esc(q.name)}</span><span class="row" style="gap:4px;color:#FFD23F;font-weight:700">${coinIcon(14)}${q.coins}</span></div><div class="track"><div style="width:${Math.round((v / q.goal) * 100)}%"></div></div><span class="tiny muted">${v} / ${q.goal}</span></div>`;
+    }).join('');
+    const unlocked = B.ACH.filter((a) => S.ach[a.id]);
+    const moodChip = { energetic: ['#1E2410', '#3B4A12', '#C6F432'], content: ['#17191E', '#262A31', '#F2F4F7'], lazy: ['#2A1A10', '#5A3418', '#FF8A3D'], couch: ['#2A1A10', '#5A3418', '#FF8A3D'] }[mood];
+    const dim = mood === 'lazy' || mood === 'couch';
+    return `<main>
+      <div class="between">
+        <div class="col" style="gap:2px"><h1 class="title">${esc(bd.name)}</h1><span class="small muted">Stage ${stage + 1} · ${B.STAGES[stage].name}</span></div>
+        ${coinPill(coins(gs))}
+      </div>
+      <div class="room-card ${dim ? 'dim' : ''}">
+        ${B.room(bd.owned, mood, unlocked.length)}
+        <button type="button" class="buddy-btn ${dim ? 'sitting' : ''}" data-a="buddyTap" aria-label="Pet ${esc(bd.name)}">${buddySVG(220, { gs })}</button>
+        <div class="bubble ${dim ? 'dim' : ''}" id="bubble">${esc(say)}</div>
+        <span class="mood-chip" style="background:${moodChip[0]};border-color:${moodChip[1]};color:${moodChip[2]}">${moodLabel(mood)}${dim && days != null ? ` · ${days} days off` : ''}</span>
+      </div>
+      <div class="card col" style="gap:10px">
+        ${bar('Strength', st.strength, '#FF8A3D', false)}${bar('Energy', st.energy, '#C6F432')}${bar('Mood', st.mood, '#5AB0FF')}
+        <div class="between tiny muted" style="border-top:1px solid #262A31;padding-top:10px">${next ? `<span>Next stage: ${next.name}</span><span>${next.at - gs.workouts} workout${next.at - gs.workouts === 1 ? '' : 's'} to go</span>` : '<span>Max stage reached — Beast mode!</span><span></span>'}</div>
+        ${dim ? `<span class="tiny muted">Nothing is lost — one workout gets ${esc(bd.name)} back to energetic.</span>` : ''}
+      </div>
+      <div class="grid3">
+        <button type="button" class="btn" data-a="openShop" data-f="food">Feed</button>
+        <button type="button" class="btn primary" style="height:48px;font-size:14px" data-a="openShop" data-f="all">Shop</button>
+        <button type="button" class="btn" data-a="tab" data-tab="wardrobe">Wardrobe</button>
+      </div>
+      ${dim ? `<button type="button" class="btn accent block" data-a="tab" data-tab="today">Wake ${esc(bd.name)} up · start ${esc(nextDay().name)}</button>` : ''}
+      <div class="between"><span class="h2">Weekly quests</span><span class="tiny muted">Resets Monday</span></div>
+      <div class="col">${quests}</div>
+      <button type="button" class="ex-item" data-a="tab" data-tab="trophies"><span class="check done" style="background:#FFD23F">${I.trophy('#0E0F12', 18)}</span><span class="body"><span class="name">Achievements</span><span class="sub">${unlocked.length} of ${B.ACH.length} unlocked</span></span>${I.chev()}</button>
+      <p class="tiny muted" style="margin:0;text-align:center">Coins: set +1 · exercise +5 · workout +25 · PR +50 · protein/creatine/weigh-in +5</p>
+    </main>`;
+  }
+
+  function viewShop() {
+    const bd = S.buddy; const gs = gameStats(); const bal = coins(gs);
+    const f = ui.shopFilter;
+    const items = B.SHOP.filter((i) => f === 'all' || i.type === f);
+    const cards = items.map((i) => {
+      const owned = bd.owned.includes(i.id);
+      const locked = (i.stage || 0) > gs.stage;
+      const eq = i.slot ? bd.equipped[i.slot] === i.id : i.wear ? !!bd.equipped.wrist : false;
+      let effect = i.type === 'food' ? `+${i.energy} energy${i.mood ? `, +${i.mood} mood` : ''}` : i.type === 'gear' ? `+${i.str} strength` : i.type === 'outfit' ? 'Outfit' : 'Room decor';
+      let action;
+      if (locked) action = `<div class="buy locked">Unlocks at ${B.STAGES[i.stage].name}</div>`;
+      else if (owned && (i.slot || i.wear)) action = `<button type="button" class="buy ${eq ? 'eq' : 'own'}" data-a="equip" data-id="${i.id}">${eq ? 'Equipped' : 'Wear'}</button>`;
+      else if (owned) action = `<div class="buy own">Owned</div>`;
+      else action = `<button type="button" class="buy ${bal < i.price ? 'poor' : ''}" data-a="buy" data-id="${i.id}">${coinIcon(14)} ${i.price}</button>`;
+      return `<div class="shop-card ${locked ? 'locked' : ''}"><div class="ic">${B.icon(i.icon, 52)}</div><span class="name">${esc(i.name)}</span><span class="tiny muted">${effect}</span>${action}</div>`;
+    }).join('');
+    const chip = (k, l) => `<button type="button" class="chip ${f === k ? 'on' : ''}" data-a="shopFilter" data-f="${k}">${l}</button>`;
+    return `<main>
+      <div class="between"><button type="button" class="icon-btn" data-a="tab" data-tab="buddy" aria-label="Back">${I.back()}</button><h1 class="title" style="font-size:22px">Shop</h1>${coinPill(bal)}</div>
+      <div class="chips">${chip('all', 'All')}${chip('food', 'Food')}${chip('gear', 'Gear')}${chip('outfit', 'Outfits')}${chip('room', 'Room')}</div>
+      ${f === 'food' ? `<div class="hint">${I.check('#C6F432', 16)}<span>Food is eaten straight away and boosts ${esc(bd.name)}'s energy and mood for 2 days. Only workouts fix laziness, though!</span></div>` : ''}
+      <div class="shop-grid">${cards}</div>
+    </main>`;
+  }
+
+  function viewWardrobe() {
+    const bd = S.buddy; const gs = gameStats();
+    const slot = (label, key, ids) => {
+      const opts = ids.filter((id) => bd.owned.includes(id));
+      const cur = key === 'wrist' ? (bd.equipped.wrist ? 'wraps' : null) : bd.equipped[key] || null;
+      return `<div class="col"><span class="small muted">${label}</span><div class="chips"><button type="button" class="chip ${!cur ? 'on' : ''}" data-a="wear" data-slot="${key}" data-id="">None</button>${opts.map((id) => `<button type="button" class="chip ${cur === id ? 'on' : ''}" data-a="wear" data-slot="${key}" data-id="${id}">${esc(B.SHOP.find((i) => i.id === id).name)}</button>`).join('')}${opts.length ? '' : '<span class="tiny muted" style="align-self:center">Buy items in the shop</span>'}</div></div>`;
+    };
+    return `<main>
+      <div class="between"><button type="button" class="icon-btn" data-a="tab" data-tab="buddy" aria-label="Back">${I.back()}</button><h1 class="title" style="font-size:22px">Wardrobe</h1><span style="width:44px"></span></div>
+      <div class="pick-preview">${buddySVG(200, { gs, mood: 'energetic' })}</div>
+      <div class="card col" style="gap:14px">
+        ${slot('Head', 'head', ['headband', 'cap', 'beanie', 'crown'])}
+        ${slot('Face', 'face', ['shades'])}
+        ${slot('Back', 'back', ['cape'])}
+        ${slot('Wrists', 'wrist', ['wraps'])}
+      </div>
+      <button type="button" class="btn block" data-a="changeBuddy">Rename, recolour or change buddy</button>
+    </main>`;
+  }
+
+  function viewTrophies() {
+    const list = B.ACH.map((a) => {
+      const d = S.ach[a.id];
+      return `<div class="ach ${d ? 'on' : ''}"><span class="ic">${I.trophy(d ? '#FFD23F' : '#3A3F48', 26)}</span><span class="body"><span class="name">${esc(a.name)}</span><span class="tiny muted">${esc(a.desc)}</span>${d ? `<span class="tiny" style="color:#C6F432">Unlocked ${fmtDay(d, { day: 'numeric', month: 'short' })}</span>` : ''}</span></div>`;
+    }).join('');
+    const n = Object.keys(S.ach).length;
+    return `<main>
+      <div class="between"><button type="button" class="icon-btn" data-a="tab" data-tab="buddy" aria-label="Back">${I.back()}</button><h1 class="title" style="font-size:22px">Achievements</h1><span class="small muted">${n}/${B.ACH.length}</span></div>
+      <div class="xpbar"><div style="width:${Math.round((n / B.ACH.length) * 100)}%"></div></div>
+      <p class="tiny muted" style="margin:0">Each one is worth +${B.ACH_COINS} coins and +${B.ACH_XP} XP.</p>
+      <div class="col">${list}</div>
+    </main>`;
+  }
+
+  function buddyActions() {
+    return {
+      pickChar: (d) => { const n = document.getElementById('inBuddyName'); const c = B.CHARS[d.id]; const oldDef = B.CHARS[ui.pick.char]; const nm = n ? n.value.trim() : ''; ui.pick.char = d.id; ui.pick.color = c.colors[0]; if (!nm || nm === oldDef.name) ui.pick.name = c.name; else ui.pick.name = nm; play('boop'); render(); },
+      pickColor: (d) => { const n = document.getElementById('inBuddyName'); if (n) ui.pick.name = n.value; ui.pick.color = d.c; play('tap'); render(); },
+      pickSkin: (d) => { const n = document.getElementById('inBuddyName'); if (n) ui.pick.name = n.value; ui.pick.skin = d.c; play('tap'); render(); },
+      adopt: () => {
+        const n = document.getElementById('inBuddyName'); const p = ui.pick; const def = B.CHARS[p.char];
+        const name = (n && n.value.trim()) || def.name;
+        const first = !S.buddy;
+        if (first) S.buddy = { char: p.char, name, color: p.color, skin: def.human ? p.skin : null, owned: [], equipped: {}, spent: 0, fed: [], adopted: dkey() };
+        else Object.assign(S.buddy, { char: p.char, name, color: p.color, skin: def.human ? p.skin : null });
+        S.seen.stage = gameStats().stage;
+        ui.pick = null; save(); ui.tab = 'buddy'; render(); window.scrollTo(0, 0);
+        play(first ? 'levelup' : 'pop'); toast(first ? `Say hi to ${name}!` : 'Buddy updated');
+      },
+      changeBuddy: () => { ui.pick = null; ui.tab = 'pick'; render(); window.scrollTo(0, 0); },
+      buddyTap: (d, el) => {
+        ui.tapN++;
+        const svg = el.querySelector('svg'); if (svg) { svg.classList.remove('tap'); void svg.offsetWidth; svg.classList.add('tap'); }
+        play('boop');
+        const b = document.getElementById('bubble');
+        if (b) { const { mood, days } = buddyMood(); const t = todaySession(); b.textContent = B.line({ mood, days, next: nextDay().name, trainedToday: t && hasSets(t), seed: Math.floor(Date.now() / 86400000) + ui.tapN }); }
+      },
+      openShop: (d) => { ui.shopFilter = d.f || 'all'; ui.tab = 'shop'; render(); window.scrollTo(0, 0); },
+      shopFilter: (d) => { ui.shopFilter = d.f; render(); },
+      buy: (d, el) => {
+        const item = B.SHOP.find((i) => i.id === d.id); const bd = S.buddy; const bal = coins();
+        if (bal < item.price) { toast(`You need ${item.price - bal} more coins — go train!`); return; }
+        if (item.price >= 150 && !confirm(`Buy ${item.name} for ${item.price} coins?`)) return;
+        bd.spent += item.price;
+        if (item.type === 'food') {
+          bd.fed.push({ id: item.id, t: Date.now(), e: item.energy, m: item.mood });
+          if (bd.fed.length > 200) bd.fed = bd.fed.slice(-200);
+          save(); play('munch'); floatText(`+${item.energy} energy`, el, '#C6F432'); toast(`${bd.name} loved the ${item.name.toLowerCase()}!`);
+        } else {
+          bd.owned.push(item.id);
+          if (item.slot) bd.equipped[item.slot] = item.id;
+          if (item.wear) bd.equipped.wrist = true;
+          save(); play('coin'); floatText(item.type === 'gear' ? `+${item.str} strength` : 'New item!', el, '#FFD23F'); toast(`${item.name} ${item.slot || item.wear ? 'equipped' : 'added'}!`);
+        }
+        render(); afterProgress();
+      },
+      equip: (d) => {
+        const item = B.SHOP.find((i) => i.id === d.id); const bd = S.buddy;
+        if (item.wear) bd.equipped.wrist = !bd.equipped.wrist;
+        else bd.equipped[item.slot] = bd.equipped[item.slot] === item.id ? null : item.id;
+        save(); play('tap'); render();
+      },
+      wear: (d) => {
+        const bd = S.buddy;
+        if (d.slot === 'wrist') bd.equipped.wrist = !!d.id; else bd.equipped[d.slot] = d.id || null;
+        save(); play('tap'); render();
+      },
+    };
   }
 
   // ---------------------------------------------------------------- actions
@@ -934,20 +1336,26 @@
       const completed = markDoneIfComplete(en, e);
       const workoutDone = completed && checkWorkoutComplete();
       save();
+      const btn = document.querySelector('[data-a="logSet"]');
       ui.edit = { ...ui.edit };
-      startRest();
+      ui.justLogged = en.sets.length - 1;
+      startRest(ui.logEx);
       render();
-      if (pr) showPR(ui.logEx, set, pr);
-      else if (workoutDone) showWorkoutDone(todaySession());
-      else if (completed) { play('done'); toast(`${e.name} complete · +20 XP`); }
-      else { play('set'); toast(`Set ${en.sets.length} logged · +5 XP`); }
-      if (pr && workoutDone) pendingWorkoutDone = true;
+      floatText(completed ? '+25 XP · +6 coins' : '+5 XP · +1 coin', document.querySelector('[data-a="addSet"], [data-a="logSet"], [data-a="nextEx"], [data-a="backToday"]') || btn);
+      if (pr) enqueue(() => showPR(ui.logEx, set, pr));
+      if (workoutDone) enqueue(() => showWorkoutDone(todaySession()));
+      if (!pr && !workoutDone) {
+        if (completed) { play('done'); ui.justDone = ui.logEx; toast(`${e.name} complete!`); }
+        else play('set');
+      }
+      afterProgress();
     },
     finishEx: () => {
       saveNote();
       const sess = todaySession(); const en = sess && sess.entries[ui.logEx]; if (!en || !en.sets.length) return;
-      en.done = true; const wd = checkWorkoutComplete(); save(); render();
-      if (wd) showWorkoutDone(todaySession()); else { play('done'); toast(`${ex(ui.logEx).name} complete · +20 XP`); }
+      en.done = true; const wd = checkWorkoutComplete(); save(); ui.justDone = ui.logEx; render();
+      if (wd) enqueue(() => showWorkoutDone(todaySession())); else { play('done'); toast(`${ex(ui.logEx).name} complete!`); floatText('+20 XP · +5 coins', document.querySelector('.btn.primary')); }
+      afterProgress();
     },
     addSet: () => { const en = todaySession().entries[ui.logEx]; en.done = false; const s = todaySession(); if (s.finished) { s.finished = false; } save(); ui.edit = null; render(); },
     editSet: (d) => { readEdit(); const en = todaySession().entries[ui.logEx]; const s = en.sets[+d.i]; ui.editIndex = +d.i; ui.edit = { w: s.w == null ? null : toDisp(s.w), r: s.r }; render(); },
@@ -968,12 +1376,14 @@
     finishWorkout: () => {
       const sess = todaySession(); if (!sess || !hasSets(sess)) return;
       if (!confirm('Finish this workout? Unlogged exercises will be skipped.')) return;
-      sess.finished = true; sess.finishedAt = Date.now(); save(); render(); showWorkoutDone(sess);
+      sess.finished = true; sess.finishedAt = Date.now(); save(); render(); enqueue(() => showWorkoutDone(sess)); afterProgress();
     },
-    supp: (d) => {
+    supp: (d, el) => {
       const k = dkey(); const day = S.daily[k] || (S.daily[k] = {});
-      day[d.k] = !day[d.k]; save(); render();
-      if (day[d.k]) { play('pop'); toast(`${d.k === 'protein' ? 'Protein' : 'Creatine'} logged · +10 XP`); }
+      day[d.k] = !day[d.k]; save();
+      if (day[d.k]) ui.justSupp = d.k;
+      render();
+      if (day[d.k]) { play('pop'); floatText('+10 XP · +5 coins', document.querySelector(`[data-k="${d.k}"]`)); afterProgress(); }
     },
     logWeight: () => weightSheet(),
     wAdj: (d) => { const i = document.getElementById('inBody'); const v = (num(i.value) ?? 0) + parseFloat(d.d); i.value = fmtNum(Math.max(0, v)); play('tap'); },
@@ -981,7 +1391,7 @@
       const v = num(document.getElementById('inBody').value);
       if (!v || v < 20 || v > 700) { toast('Enter a valid weight'); return; }
       const first = S.body[dkey()] == null;
-      S.body[dkey()] = fromDisp(v); save(); closeOverlay(); render(); play('pop'); toast(first ? 'Weight logged · +5 XP' : 'Weight updated');
+      S.body[dkey()] = fromDisp(v); save(); closeOverlay(); render(); play('pop'); toast(first ? 'Weight logged · +5 XP · +5 coins' : 'Weight updated'); afterProgress();
     },
     deleteWeight: () => { delete S.body[dkey()]; save(); closeOverlay(); render(); },
     range: (d) => { ui.range = d.r; render(); },
@@ -993,6 +1403,7 @@
     setUnit: (d) => { saveHeight(); S.settings.unit = d.u; save(); render(); },
     setRest: (d) => { S.settings.restSec = +d.s; save(); render(); },
     setSound: (d) => { S.settings.sound = d.v === '1'; save(); render(); if (S.settings.sound) play('pop'); },
+    setFlag: (d) => { S.settings[d.k] = d.v === '1'; save(); applyAudioSession(); render(); if (d.k === 'silentMode' && S.settings.sound) play('pop'); },
     // swaps
     openSwap: () => {
       const sess = todaySession(); const en = sess && sess.entries[ui.logEx];
@@ -1043,10 +1454,12 @@
     deletePhoto: async (d) => { if (!confirm('Delete this photo?')) return; await photoTx('readwrite', (st) => st.delete(d.id)); closeOverlay(); loadPhotos(); },
     // timer
     restAdd: () => { if (!ui.rest) return; if (ui.rest.fired) { ui.rest = { end: Date.now() + 30000, total: 30, fired: false }; clearInterval(restInterval); restInterval = setInterval(tickRest, 250); render(); return; } ui.rest.end += 30000; ui.rest.total += 30; },
-    restStop: () => { ui.rest = null; clearInterval(restInterval); const rb = document.getElementById('restBar'); if (rb) rb.remove(); },
-    closeSheet: () => { closeOverlay(); if (pendingWorkoutDone) { pendingWorkoutDone = false; showWorkoutDone(todaySession()); } },
+    restStop: () => { ui.rest = null; clearInterval(restInterval); const rb = document.getElementById('restBar'); if (rb) rb.remove(); $app.classList.remove('has-rest'); updateWakeLock(); },
+    restGo: (d) => { const el = document.getElementById('restDone'); if (el) el.remove(); openEx(d.ex); },
+    restDismiss: () => { const el = document.getElementById('restDone'); if (el) el.remove(); },
+    closeSheet: () => { closeOverlay(); nextOverlay(); },
+    ...buddyActions(),
   };
-  let pendingWorkoutDone = false;
 
   function saveHeight() {
     const c = document.getElementById('inHeight'); const f = document.getElementById('inFt'); const i = document.getElementById('inIn');
@@ -1069,7 +1482,8 @@
         if (orig === newId) delete sess.swaps[orig]; else sess.swaps[orig] = newId;
       }
       if (sess.entries[c.exId] && !sess.entries[c.exId].sets.length) delete sess.entries[c.exId];
-      save(); closeOverlay(); toast(`Swapped to ${ex(newId).name}${c.always ? ' (permanent)' : ' for today'}`); openEx(newId);
+      S.swapsUsed = (S.swapsUsed || 0) + 1;
+      save(); closeOverlay(); toast(`Swapped to ${ex(newId).name}${c.always ? ' (permanent)' : ' for today'}`); openEx(newId); afterProgress();
     } else if (c.mode === 'plan') {
       S.plan[c.day].exercises[c.i] = newId; save(); closeOverlay(); render(); toast('Plan updated');
     } else {
@@ -1144,7 +1558,10 @@
   });
   document.addEventListener('focusin', (ev) => { if (ev.target.id === 'inW' || ev.target.id === 'inR' || ev.target.id === 'inBody') setTimeout(() => ev.target.select && ev.target.select(), 0); });
   document.addEventListener('input', (ev) => { if (ev.target.id === 'inW' || ev.target.id === 'inR') readEdit(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (ui.rest) tickRest(); if (ui.tab === 'today') render(); } else saveNote(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') { if (ui.rest) tickRest(); if (ui.tab === 'today' || ui.tab === 'buddy') render(); else updateWakeLock(); }
+    else saveNote();
+  });
 
   // URL import, e.g. #health?weight=78.4&steps=9000
   if (location.hash.startsWith('#health')) {
@@ -1162,5 +1579,7 @@
   // test hook (harmless in production)
   window.__gym = { get state() { return S; }, ui, render };
 
+  applyAudioSession();
+  initSeen();
   render();
 })();
